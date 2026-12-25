@@ -130,6 +130,39 @@ try {
   await expect(choose(saver)).toBeDisabled();
   await expect(savedPlan).toContainText('$735');
 
+  // A saved group plan reopens with its group size and a budget that covers it.
+  await booked.getByLabel('Budget', { exact: true }).fill('5000');
+  await button(booked, '1 traveler').click();
+  const party = booked.getByRole('dialog', { name: 'Travelers', exact: true });
+  await button(party, 'More adults').click();
+  await button(party, 'Done').click();
+  const groupPlan = cards(booked).filter({ has: booked.getByRole('heading', { name: 'Red-eye + Brooklyn hotel · free time · 2 travelers', exact: true }) });
+  await choose(groupPlan).click();
+  await expect(savedPlan).toContainText('$1,025');
+  await booked.reload();
+  await expect(savedPlan).toContainText('$1,025');
+  await expect(booked.getByText('Saved selection restored.', { exact: false })).toContainText('starts at $1,025');
+  await expect(button(booked, '2 travelers')).toBeVisible();
+  await expect(groupPlan).toHaveAttribute('data-selected', 'true');
+
+  // A plan for another destination is saved to its own trip; a mounted reset clears it as well.
+  await booked.getByLabel('Describe your trip', { exact: true }).fill('A weekend in Chicago for 2 people under $1,200');
+  await button(booked, 'Plan it').click();
+  const comparison = booked.getByRole('region', { name: 'Plan comparison' });
+  await expect(comparison).toContainText('plans for Chicago');
+  await choose(cards(booked).first()).click();
+  await expect(booked.getByRole('status').filter({ hasText: 'Added Chicago Weekend to your trips.' })).toBeVisible();
+  await expect(cards(booked).first()).toHaveAttribute('data-selected', 'true');
+  await expect(savedPlan).toContainText('Red-eye + Brooklyn hotel');
+  await button(booked, '+1 hour').click();
+  await expect(booked.getByText('Demo clock set to', { exact: false })).toBeVisible();
+  await expect(cards(booked).first()).toHaveAttribute('data-selected', 'true');
+  await button(booked, 'Load sample trip').click();
+  await expect(savedPlan).toHaveCount(0);
+  await expect(comparison).toContainText('plans for New York');
+  await expect(booked.getByText('Added Chicago Weekend', { exact: false })).toHaveCount(0);
+  await expect(booked.getByRole('log', { name: 'Conversation with WayFare' })).toHaveCount(0);
+
   // An external selection/reset restores the genuinely booked reference state.
   await button(booked, 'Show the reference scenario').click();
   await expect(booked.getByText('Reference scenario loaded:', { exact: false })).toBeVisible();
@@ -143,6 +176,18 @@ try {
   await current.getByRole('link', { name: 'View your trip', exact: true }).click();
   await expect(booked).toHaveURL(new RegExp(`${trip}$`));
   await expect(booked.getByRole('heading', { name: 'NY Trip', exact: true, level: 1 })).toBeVisible();
+  // Plan's message styles must not turn shared Ask bubbles into flex columns.
+  await expect(booked.locator('.wf-money-tiles')).toContainText('+$820');
+  await button(booked, 'Ask WayFare').click();
+  const assistantPanel = booked.getByRole('region', { name: 'WayFare assistant' });
+  await button(assistantPanel, 'How much will I get back?').click();
+  const refundReply = assistantPanel.locator('.wf-msg[data-who="ai"]').last();
+  await expect(refundReply).toContainText('That’s +$820 back');
+  await expect(refundReply).toHaveCSS('display', 'block');
+  for (const width of [1440, 390, 320]) {
+    await booked.setViewportSize({ width, height: 1000 });
+    expect(await refundReply.evaluate(el => el.scrollWidth - el.clientWidth), `Ask refund reply overflow after Plan at ${width}`).toBeLessThanOrEqual(1);
+  }
   await booked.close();
 
   const page = await planningPage();
@@ -230,17 +275,17 @@ try {
     await expect(choose(cards(page).first())).toBeEnabled();
   }
 
-  // Picker limits work; quotes remain one-traveler samples at every group size.
+  // Picker limits work; more travelers re-price the sample quotes as a group (Jiwoo, Nov 7).
   await button(page, '1 traveler').click();
   const travelers = page.getByRole('dialog', { name: 'Travelers', exact: true });
   await expect(button(travelers, 'Fewer adults')).toBeDisabled();
   await expect(button(travelers, 'Fewer children')).toBeDisabled();
   await button(travelers, 'More children').click();
   await button(travelers, 'Done').click();
-  await expect(page.locator('.wf-ah')).toContainText('one traveler');
-  await expect(page.locator('.wf-ah')).toContainText('group pricing is not supported');
+  await expect(page.locator('.wf-ah')).toContainText('2 travelers (group pricing)');
   await expect(page.locator('.wf-ah')).not.toContainText('the final price updates for your group');
-  await expect(cards(page).first()).toContainText('$815');
+  // Saver for two: flights and walk per person, one room, one shuttle: $580 + $380 + $160 + $65.
+  await expect(cards(page).first()).toContainText('$1,185');
   await button(page, '2 travelers').click();
   for (let n = 2; n < 9; n++) await button(travelers, 'More adults').click();
   await expect(button(travelers, 'More adults')).toBeDisabled();
@@ -255,7 +300,8 @@ try {
   // Prompt text cannot silently invent a different destination.
   await page.getByLabel('Describe your trip', { exact: true }).fill('A weekend in Paris');
   await button(page, 'Plan it').click();
-  await expect(page.locator('.wf-ah')).toContainText('only has sample candidates for San Francisco → New York');
+  await expect(page.getByRole('log', { name: 'Conversation with WayFare' })).toContainText('I don’t have sample trips for Paris yet');
+  await expect(page.locator('.wf-ah')).toContainText('plans for New York');
   await expect(cards(page).first()).toContainText('$815');
   const nonstop = cards(page).filter({ has: page.getByRole('heading', { name: 'Nonstop + Midtown hotel', exact: true }) });
   await choose(nonstop).click();
@@ -285,20 +331,29 @@ try {
   await expect(button(page, 'Save reviewed booking')).toBeDisabled();
   await review.getByLabel(/I reviewed the facts and confirm/).check();
   await expect(button(page, 'Save reviewed booking')).toBeEnabled();
-  await review.getByLabel('Currency (USD trip)').fill('EUR');
-  await expect(review.getByLabel('Currency (USD trip)')).toHaveAttribute('aria-invalid', 'true');
+  await review.getByLabel('Currency').fill('EUR');
+  await expect(review.getByLabel('Currency')).toHaveAttribute('aria-invalid', 'true');
   await expect(button(page, 'Save reviewed booking')).toBeDisabled();
-  await review.getByLabel('Currency (USD trip)').fill('USD');
-  const start = review.getByLabel('Start (UTC ISO instant)');
+  await review.getByLabel('Currency').fill('USD');
+  const start = review.getByLabel('Starts');
   const validStart = await start.inputValue();
-  await start.fill('2026-02-30T20:00:00Z');
+  // Times are reviewed as local wall time in the booking's zone (check-in 3:00 PM New York).
+  expect(validStart).toBe('2026-11-20T15:00');
+  // An end before the start is rejected.
+  const end = review.getByLabel('Ends');
+  const validEnd = await end.inputValue();
+  await end.fill('2026-11-19T10:00');
+  await expect(end).toHaveAttribute('aria-invalid', 'true');
+  await end.fill(validEnd);
+  // A blank start is rejected.
+  await start.fill('');
   await expect(start).toHaveAttribute('aria-invalid', 'true');
   await expect(button(page, 'Save reviewed booking')).toBeDisabled();
   await start.fill(validStart);
   await review.getByLabel('Provider', { exact: true }).fill('');
   await expect(button(page, 'Save reviewed booking')).toBeDisabled();
   await review.getByLabel('Provider', { exact: true }).fill('Harbor Line Hotel Midtown');
-  await review.getByLabel('Booking title', { exact: true }).fill('Reviewed hotel stay');
+  await review.getByLabel('Booking title').fill('Reviewed hotel stay');
   await expect(button(page, 'Save reviewed booking')).toBeEnabled();
   expect(await columns(page, '.wf-intake-layout')).toBe(2);
   expect(await columns(page, '.wf-intake-review-fields')).toBe(2);
@@ -321,7 +376,7 @@ try {
     expect(await overflow(page), `review overflow at ${width}`).toBeLessThanOrEqual(0);
     expect(await columns(page, '.wf-intake-review-fields')).toBe(1);
     expect(await columns(page, '.wf-intake-layout')).toBe(1);
-    const modeNotice = page.locator('.wf-alert').filter({ has: page.getByText('Sample mode: extraction is simulated', { exact: true }) });
+    const modeNotice = page.locator('.wf-intake-mode').filter({ hasText: 'Sample mode' });
     const noticeBox = await modeNotice.boundingBox();
     const reviewBox = await review.boundingBox();
     const originalBox = await card(page, 'Original document').boundingBox();
@@ -377,7 +432,7 @@ try {
   await button(other, 'Use sample document').click();
   await button(other, 'Extract booking').click();
   const otherReview = card(other, 'Review before saving');
-  await otherReview.getByLabel('Paid amount (blank means unknown)').fill('');
+  await otherReview.getByLabel('Amount paid').fill('');
   await otherReview.getByLabel(/Policy terms are uncertain/).check();
   await otherReview.getByLabel(/I reviewed the facts and confirm/).check();
   await button(other, 'Save reviewed booking').click();
@@ -392,7 +447,7 @@ try {
   expect(policy.reviewState).toBe('needs_review');
   expect(policy.refundTiers).toHaveLength(0);
   expect(errors).toEqual([]);
-  console.log('PASS: saved selection/total/free-time restoration with explicit missing-budget/ranking defaults; mounted reset refresh, genuine booked reference/reload, unrelated refresh preserves invalid drafts; r2-final controls/ranking/validation/unknown/over-budget/scope; selection/replay/reload and Import navigation; intake validation/evidence/duplicates/Unknown money/policy; 1440–320px layouts; no page errors.');
+  console.log('PASS: saved selection/total/free-time restoration with explicit missing-budget/ranking defaults; mounted reset refresh, booked reference/reload, unrelated refresh preserves invalid drafts; r2-final automatic/booked and unbooked startup; route/date/traveler controls; immediate ranking and budget edits; invalid/unknown/over-budget blocking; group pricing and unsupported-destination replies; selection/replay/reload and Import navigation; intake validation, editable evidence, duplicate/reload, preserved errors and Unknown money/policy; 1440–320px grids, pickers and narrow notice/source order; no page errors.');
 } finally {
   await browser?.close();
   await server.close();

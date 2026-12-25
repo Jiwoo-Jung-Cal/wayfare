@@ -2,18 +2,24 @@
 // Visual layer by Agent 1 under Jiwoo's design-implementation scope. Logic is Agent 2's and
 // unchanged: createPlanGenerator / generatePlans (validation, unsupported inputs, ranking,
 // budget fit, unknown price never free) and selectPlanningOption (idempotent selection).
-// The composer's free text is not interpreted in this sample build; the trip's route and
-// dates come from the route and date chips, and the answer says so.
+// The composer is a scripted demo assistant (assistant.ts): it reads destination, travelers,
+// budget and priority from the message with simple rules; no AI model is used. Chicago and Tokyo
+// plans create their own workspace trip when chosen (catalog.ts).
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { appError, isUnknown, type AppError, type FeatureModule, type FeaturePageProps, type MaybeMoney, type PlanOption } from '../../core/index.ts';
 import { ErrorState, Notice } from '../../ui/index.tsx';
 import { Icon, LogoMark } from '../../ui/icons.tsx';
 import { SAMPLE_SCOPE, createPlanGenerator, defaultPreferences, type ComparedPlan, type PlanningResult, type Preferences } from './handler.ts';
+import { DESTINATIONS, destinationFor, destinationOfTrip, tripFor, type Destination } from './catalog.ts';
+import { applyRequest, scriptedAssistant, type PlanAssistant } from './assistant.ts';
 import { samePlan, selectPlanningOption } from './selection.ts';
-import { restoredPreferences } from './restoration.ts';
+import { restoredPreferences, savedSelections, selectionKey, type SavedSelections } from './restoration.ts';
 import { planArt, type ArtKey } from './planArt.ts';
 import './wayfinder.css';
+import photoMidtown from './photos/plan-midtown.jpg';
+import photoBrooklyn from './photos/plan-brooklyn.jpg';
+import photoFlex from './photos/plan-flex.jpg';
 
 const CAT: Record<string, [string, string]> = {
   flight: ['Flight', 'var(--wf-color-cat-flight)'],
@@ -23,8 +29,18 @@ const CAT: Record<string, [string, string]> = {
   other: ['Other', 'var(--wf-color-text-muted)'],
 };
 const LEVEL = { low: 0, medium: 1, high: 2 } as const;
-const ART: Record<string, ArtKey> = { 'plan-demo-nonstop': 'hotel', 'plan-demo-saver': 'brooklyn', 'plan-demo-flex': 'walk' };
-const baseId = (id: string) => id.replace(/-free-time$/, '');
+const ART: Record<string, ArtKey> = {
+  'plan-demo-nonstop': 'hotel', 'plan-demo-saver': 'brooklyn', 'plan-demo-flex': 'walk',
+  'plan-chi-nonstop': 'flight', 'plan-chi-saver': 'hotel', 'plan-chi-flex': 'walk',
+  'plan-tyo-nonstop': 'flight', 'plan-tyo-saver': 'brooklyn', 'plan-tyo-flex': 'hotel',
+};
+/** Stock photos for the New York plans, supplied by Jiwoo (prototype r2 photos/). Other trips keep the illustrations. */
+const PHOTO: Record<string, [src: string, alt: string]> = {
+  'plan-demo-nonstop': [photoMidtown, 'Midtown Manhattan'],
+  'plan-demo-saver': [photoBrooklyn, 'Brooklyn'],
+  'plan-demo-flex': [photoFlex, 'Lower Manhattan'],
+};
+const baseId = (id: string) => id.replace(/-x\d+$/, '').replace(/-free-time$/, '');
 const m0 = (m: MaybeMoney | undefined | null) => {
   if (!m || isUnknown(m)) return '?';
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: m.currency, maximumFractionDigits: m.amountMinor % 100 === 0 ? 0 : 2 }).format(Math.abs(m.amountMinor) / 100);
@@ -45,25 +61,43 @@ const Dots = ({ n, label }: { n: number; label: string }) => (
 
 function Pop({ open, label, onClose, children, left }: { open: boolean; label: string; onClose: () => void; children: React.ReactNode; left: number }) {
   const ref = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  // Focus the first control once when the popover opens. (Running this on every render moved
+  // focus back to the first field after each keystroke, so the destination couldn't be typed.)
+  useEffect(() => {
+    if (open) ref.current?.querySelector<HTMLElement>('button,input')?.focus();
+  }, [open]);
   useEffect(() => {
     if (!open) return;
-    ref.current?.querySelector<HTMLElement>('button,input')?.focus();
-    const out = (e: MouseEvent) => { if (!(e.target as HTMLElement).closest('.wf-pop,.wf-chipb')) onClose(); };
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const out = (e: MouseEvent) => { if (!(e.target as HTMLElement).closest('.wf-pop,.wf-chipb')) closeRef.current(); };
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && closeRef.current();
     document.addEventListener('mousedown', out); document.addEventListener('keydown', esc);
     return () => { document.removeEventListener('mousedown', out); document.removeEventListener('keydown', esc); };
-  }, [open, onClose]);
+  }, [open]);
   if (!open) return null;
   return <div ref={ref} className="wf-pop" role="dialog" aria-label={label} style={{ left }}>{children}</div>;
 }
 
+/** The composer's assistant. Swap for a server-backed one once a live model is configured. */
+export const planAssistant: PlanAssistant = scriptedAssistant();
+
 export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   const navigate = useNavigate();
-  const [preferences, setPreferences] = useState<Preferences>(() => defaultPreferences({ workspaceId: 'pending', now: ctx.clock.now() }));
+  const home = destinationOfTrip(tripId) ?? DESTINATIONS.nyc;
+  const [preferences, setPreferences] = useState<Preferences>(() => defaultPreferences({ workspaceId: 'pending', now: ctx.clock.now() }, home.key));
+  const [thread, setThread] = useState<{ from: 'you' | 'wayfare' | 'error'; text: string; retry?: string }[]>([]);
+  const [thinking, setThinking] = useState(false);
+  const assistant = useRef<PlanAssistant>(planAssistant).current;
+  const askAbort = useRef<AbortController | null>(null);
+  const threadEnd = useRef<HTMLDivElement>(null);
+  const [addedTrip, setAddedTrip] = useState<{ id: string; title: string } | null>(null);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [tripTitle, setTripTitle] = useState('your trip');
-  const [booked, setBooked] = useState(false);
-  const [saved, setSaved] = useState<PlanOption | null>(null);
+  // Every trip's saved plan: the comparison can show another destination, whose plan belongs to its own trip.
+  const [selections, setSelections] = useState<SavedSelections>({});
+  const saved = selections[tripId]?.plan ?? null;
+  const booked = selections[tripId]?.booked ?? false;
   const [result, setResult] = useState<PlanningResult | null>(null);
   const [error, setError] = useState<AppError | null>(null);
   const [loading, setLoading] = useState(false);
@@ -74,15 +108,15 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   const [replayed, setReplayed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [prompt, setPrompt] = useState('');
-  const [asked, setAsked] = useState('');
   const [pop, setPop] = useState<null | 'trav' | 'date' | 'route'>(null);
   const [trav, setTrav] = useState({ a: 1, c: 0 });
   const [draftDates, setDraftDates] = useState({ from: '', to: '' });
   const [dateErr, setDateErr] = useState(false);
   const [budgetText, setBudgetText] = useState<string | null>(null);
-  const [restored, setRestored] = useState(false);
+  /** The budget a restored comparison starts at, while its notice is shown. */
+  const [restoredBudget, setRestoredBudget] = useState<string | null>(null);
   const loadedSelection = useRef<string | null>(null);
-  const localSelection = useRef<string | null>(null);
+  const localSelection = useRef<PlanOption | null>(null);
   const busy = useRef(false);
   const retry = useRef<() => void>(() => {});
   const answerRef = useRef<HTMLDivElement>(null);
@@ -99,24 +133,29 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
       if (!snap.ok) { setError(snap.error); return; }
       const trip = snap.value.trips.find((t) => t.id === tripId);
       if (!trip) { setError(appError('not_found', 'Could not find the saved trip')); return; }
-      const selected = snap.value.plans.find((p) => p.tripId === tripId && p.id === trip.selectedPlanId) ?? null;
-      const key = JSON.stringify([trip.workspaceId, trip.id, trip.origin, trip.destination, trip.startDate, trip.endDate, selected]);
+      const current = savedSelections(snap.value);
+      const selected = current[tripId]?.plan ?? null;
+      const key = selectionKey(trip, current);
+      const previous = loadedSelection.current;
+      const local = localSelection.current;
+      localSelection.current = null;
+      loadedSelection.current = key;
       setWorkspaceId(trip.workspaceId);
       setTripTitle(trip.title);
-      setBooked(snap.value.bookings.some((b) => b.tripId === tripId));
-      setSaved(selected);
-      if (loadedSelection.current === key) { localSelection.current = null; return; } // Preserve edited drafts and their errors.
-      const ownSave = loadedSelection.current !== null && localSelection.current === selected?.id;
-      localSelection.current = null;
-      if (ownSave) { loadedSelection.current = key; return; } // In-memory preferences describe this selection.
-      generator.invalidate();
+      setSelections(current);
+      if (previous === key) return; // Preserve edited drafts and their errors.
+      if (previous !== null && local && current[local.tripId]?.plan.id === local.id) return; // In-memory preferences describe this selection.
+      if (previous !== null) { // A reset or outside change: the conversation and messages describe the old state.
+        askAbort.current?.abort();
+        setThinking(false); setThread([]);
+      }
       const next = restoredPreferences(trip, selected, { workspaceId: trip.workspaceId, now: ctx.clock.now() });
-      setPreferences(next); setBudgetText(null); setTrav({ a: 1, c: 0 });
-      setPop(null); setDateErr(false); setDirty(false); setMessage(''); setReplayed(false);
-      setRestored(selected !== null); setResult(null); setLoading(true); setError(null);
+      setPreferences(next); setBudgetText(null); setTrav({ a: next.travelers, c: 0 });
+      setPop(null); setDateErr(false); setDirty(false); setMessage(''); setReplayed(false); setAddedTrip(null);
+      setRestoredBudget(selected ? next.budget : null); setResult(null); setLoading(true); setError(null);
+      // Like the reference, the comparison for the trip's sample route is shown on arrival.
       const response = await generator.generate(next, { tripId, workspaceId: trip.workspaceId, now: ctx.clock.now() });
-      if (!active || !response) return;
-      loadedSelection.current = key;
+      if (!response) return; // Superseded by a newer request, or the page closed.
       setLoading(false);
       if (response.ok) setResult(response.value);
       else setError(response.error);
@@ -127,8 +166,9 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   async function generate(next: Preferences = preferences) {
     if (!workspaceId) return;
     retry.current = () => { void generate(next); };
-    setLoading(true); setError(null); setMessage('');
-    const response = await generator.generate(next, { tripId, workspaceId, now: ctx.clock.now() });
+    setLoading(true); setError(null); setMessage(''); setRestoredBudget(null);
+    const target = destinationFor(next.destination);
+    const response = await generator.generate(next, { tripId: target?.tripId ?? tripId, workspaceId, now: ctx.clock.now() });
     if (!response) return;
     setLoading(false);
     if (response.ok) { setResult(response.value); setDirty(false); }
@@ -136,7 +176,7 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   }
   /** Changing what matters re-ranks at once through the same generator (stale results can't be chosen meanwhile). */
   function change(patch: Partial<Preferences>, regenerate = true) {
-    generator.invalidate(); setLoading(false); setDirty(true); setError(null); setMessage(''); setRestored(false);
+    generator.invalidate(); setLoading(false); setDirty(true); setError(null); setMessage(''); setRestoredBudget(null);
     const next = { ...preferences, ...patch };
     setPreferences(next);
     if (regenerate && result) void generate(next);
@@ -147,23 +187,73 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
     retry.current = () => { void select(plan); };
     busy.current = true; setSaving(plan.id); setError(null); setMessage('');
     try {
+      // A plan for another destination (Chicago, Tokyo) belongs to its own trip: add it first.
+      const target = destinationOfTrip(plan.tripId);
+      let created: { id: string; title: string } | null = null;
+      if (plan.tripId !== tripId && target) {
+        const exists = await ctx.repo.getTrip(plan.tripId);
+        if (!exists.ok) {
+          const made = await ctx.repo.saveTrip(tripFor(target.key, { workspaceId: plan.workspaceId, now: ctx.clock.now() }), { expectedRevision: null });
+          if (!made.ok) { setError(made.error); return; }
+          created = { id: target.tripId, title: target.title };
+        }
+      }
       const response = await selectPlanningOption(ctx.repo, plan, ctx.clock.now());
       if (!response.ok) { setError(response.error); return; }
-      localSelection.current = response.value.plan.id;
-      setSaved({ ...response.value.plan, status: 'selected' });
+      localSelection.current = response.value.plan;
       // Bookings may have changed since this page loaded (e.g. a demo reset): read them again
       // so a newly selected plan is never labelled booked when the trip has no bookings.
       const snap = await ctx.repo.snapshot();
-      setBooked(snap.ok && snap.value.bookings.some((b) => b.tripId === tripId));
+      const chosen = response.value.plan;
+      setSelections((all) => snap.ok ? savedSelections(snap.value) : { ...all, [chosen.tripId]: { plan: chosen, booked: false } });
+      setRestoredBudget(null);
       setReplayed(response.value.replayed);
-      setMessage(response.value.replayed ? 'This plan is already selected. No reservation was made.' : 'Plan saved. No reservation was made.');
+      setAddedTrip(plan.tripId !== tripId && target ? { id: target.tripId, title: target.title } : null);
+      setMessage(created ? `Added ${created.title} to your trips. Plan saved. No reservation was made.`
+        : response.value.replayed ? 'This plan is already selected. No reservation was made.' : 'Plan saved. No reservation was made.');
       try { await ctx.refresh(); } catch { setError(appError('unavailable', 'Plan saved, but the dashboard could not refresh. Reload to see it.')); }
     } catch { setError(appError('unavailable', 'Could not select the plan. Your options are preserved.')); }
     finally { busy.current = false; setSaving(null); }
   }
-  function ask(q: string) {
-    setAsked(q || 'the sample trip');
-    void generate().then(() => answerRef.current?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' }));
+  async function ask(q: string, retrying = false) {
+    if (thinking) return;
+    const current = destinationFor(preferences.destination) ?? home;
+    if (!retrying) setThread((t) => [...t.filter((m) => m.from !== 'error'), ...(q ? [{ from: 'you' as const, text: q }] : [])]);
+    else setThread((t) => t.filter((m) => m.from !== 'error'));
+    setPrompt('');
+    setThinking(true);
+    askAbort.current?.abort();
+    const abort = (askAbort.current = new AbortController());
+    let res;
+    try { res = await assistant.respond({ text: q, preferences, current }, abort.signal); }
+    catch { res = { ok: false as const, error: { message: 'WayFare couldn’t reply. Your plans are unchanged.', retryable: true } }; }
+    if (abort.signal.aborted) return;
+    setThinking(false);
+    if (!res.ok) {
+      setThread((t) => [...t, { from: 'error', text: res.error.message, ...(res.error.retryable ? { retry: q } : {}) }]);
+      return;
+    }
+    const req = res.value.request;
+    const next = applyRequest(preferences, req);
+    setThread((t) => [...t, { from: 'wayfare', text: res.value.reply }]);
+    if (req.unknownPlace) return;
+    if (req.travelers) setTrav({ a: req.travelers, c: 0 });
+    if (req.budget) setBudgetText(null);
+    setAddedTrip(null);
+    generator.invalidate(); setDirty(false); setPreferences(next);
+    void generate(next).then(() => answerRef.current?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' }));
+  }
+  useEffect(() => {
+    if (thread.length || thinking) threadEnd.current?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' });
+  }, [thread.length, thinking]);
+  useEffect(() => () => askAbort.current?.abort(), []);
+  /** Route popover Done: a known city name picks that destination, its sample dates and budget. */
+  function applyRoute() {
+    const d = destinationFor(preferences.destination);
+    const next = d ? { ...preferences, destination: d.name, ...(d.name !== (result?.preferences.destination ?? '') ? { startDate: d.startDate, endDate: d.endDate, budget: d.defaultBudget } : {}) } : preferences;
+    setBudgetText(null); setAddedTrip(null);
+    generator.invalidate(); setPreferences(next);
+    void generate(next);
   }
   const fieldError = (key: keyof Preferences) => error?.issues?.find((entry) => entry.path === key)?.message
     ?? (error?.code === 'unsupported' && (key === 'destination' || key === 'origin') ? 'Use the supported SFO–New York route and November 20–23 dates.' : undefined);
@@ -171,10 +261,12 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   const shownPreferences = result?.preferences ?? preferences;
   const nights = nightsBetween(shownPreferences.startDate, shownPreferences.endDate);
   const budgetNum = parseFloat(shownPreferences.budget);
+  const shownDest: Destination = destinationFor(shownPreferences.destination) ?? home;
 
   const card = ({ plan, knownSubtotal, budgetStatus }: ComparedPlan, index: number, list: ComparedPlan[]) => {
-    const isSaved = saved ? saved.id === plan.id && samePlan(saved, plan) : false;
-    const isCurrent = isSaved && booked;
+    const selection = selections[plan.tripId];
+    const isSaved = selection ? selection.plan.id === plan.id && samePlan(selection.plan, plan) : false;
+    const isCurrent = isSaved && !!selection?.booked;
     const total = plan.total;
     const known = !isUnknown(knownSubtotal) ? knownSubtotal.amountMinor / 100 : 0;
     const left = !isUnknown(total) ? budgetNum - total.amountMinor / 100 : null;
@@ -183,12 +275,13 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
       : known > budgetNum ? <span className="wf-loss">{m0({ amountMinor: Math.round((known - budgetNum) * 100), currency: 'USD' })}+ over budget</span>
       : <span className="wf-muted">Can’t check budget yet</span>;
     const badge = index === 0 ? { tone: 'ok', icon: 'check' as const, text: { price: 'Best price', convenience: 'Most convenient', flexibility: 'Most flexible' }[result!.preferences.priority] }
-      : isSaved ? { tone: 'info', icon: 'spark' as const, text: booked ? 'Your current trip' : 'Your selected plan' } : null;
+      : isSaved ? { tone: 'info', icon: 'spark' as const, text: isCurrent ? 'Your current trip' : 'Your selected plan' } : null;
     const block = budgetStatus === 'unknown' ? 'A price is still unknown. You can choose this once every part is quoted.' : budgetStatus === 'over' ? 'This is over your budget. Raise the budget or pick “Free time” to choose it.' : '';
     const disabled = initializing || dirty || loading || saving !== null || budgetStatus !== 'within';
     return <article key={plan.id} className="wf-pcard" data-selected={isSaved || undefined} aria-labelledby={`wf-pc-${plan.id}`} style={{ animationDelay: `${index * 70}ms` }}>
-      <div className="wf-ph" role="img" aria-label={`Illustration: ${plan.label}`}>
-        <span dangerouslySetInnerHTML={{ __html: planArt(ART[baseId(plan.id)] ?? 'hotel') }} />
+      <div className="wf-ph" role="img" aria-label={PHOTO[baseId(plan.id)] ? `Photo: ${PHOTO[baseId(plan.id)]![1]}` : `Illustration: ${plan.label}`}>
+        {PHOTO[baseId(plan.id)] ? <img className="wf-photo" src={PHOTO[baseId(plan.id)]![0]} alt="" loading="lazy" />
+          : <span dangerouslySetInnerHTML={{ __html: planArt(ART[baseId(plan.id)] ?? 'hotel') }} />}
         {badge && <span className="wf-tag wf-ph-badge" data-tone={badge.tone}><Icon name={badge.icon} />{badge.text}</span>}
       </div>
       <span className="wf-rank">OPTION {index + 1}{isCurrent ? ' · BOOKED' : ''}</span>
@@ -206,7 +299,7 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
         <ul className="wf-assume">{plan.assumptions.map((a) => <li key={a}>{a}</li>)}</ul>
       </details>
       <div>
-        {isCurrent ? <Link className="wf-button" data-size="sm" to={`/trips/${tripId}`}>View your trip</Link>
+        {isCurrent ? <Link className="wf-button" data-size="sm" to={`/trips/${plan.tripId}`}>View your trip</Link>
           : <button type="button" className="wf-button" data-size="sm" data-variant={isSaved ? 'secondary' : 'dark'} disabled={disabled} onClick={() => void select(plan)}>{saving === plan.id ? 'Saving plan…' : isSaved ? 'Selected plan' : 'Choose this plan'}</button>}
       </div>
       {!isCurrent && block && <p className="wf-why-no">{block}</p>}
@@ -228,7 +321,7 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
     <div className="wf-plan-hero">
       <LogoMark className="wf-plan-wm" />
       <h1>Where to next?</h1>
-      <p>Describe the trip you want. WayFare compares options, shows every cost, and books it for you.</p>
+      <p>Describe the trip you want. WayFare compares options, shows listed costs, and helps you choose a plan.</p>
       <form className="wf-composer" onSubmit={(e) => { e.preventDefault(); ask(prompt.trim()); }}>
         <label htmlFor="wf-prompt" className="wf-visually-hidden">Describe your trip</label>
         <textarea id="wf-prompt" rows={2} placeholder="3 nights in New York from San Francisco, under $1,000, with a skyline walk" value={prompt} onChange={(e) => setPrompt(e.target.value)}
@@ -238,7 +331,7 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
           <button type="button" className="wf-chipb wf-chip-route" aria-haspopup="dialog" aria-expanded={pop === 'route'} aria-label={`Route: ${preferences.origin} → ${preferences.destination}`} title={`${preferences.origin} → ${preferences.destination}`} onClick={() => setPop(pop === 'route' ? null : 'route')}><Icon name="route" /><span>{preferences.origin} → {preferences.destination}</span></button>
           <button type="button" className="wf-chipb" aria-haspopup="dialog" aria-expanded={pop === 'trav'} onClick={() => setPop(pop === 'trav' ? null : 'trav')}><Icon name="user" /><span>{travelers} traveler{travelers > 1 ? 's' : ''}</span></button>
           <button type="button" className="wf-chipb" aria-haspopup="dialog" aria-expanded={pop === 'date'} onClick={() => { setDraftDates({ from: preferences.startDate, to: preferences.endDate }); setDateErr(false); setPop(pop === 'date' ? null : 'date'); }}><Icon name="cal" /><span>{dateLabel(preferences.startDate, preferences.endDate)}</span></button>
-          <button type="submit" className="wf-send" aria-label="Plan it" disabled={!workspaceId || loading || initializing}><Icon name="send" /></button>
+          <button type="submit" className="wf-send" aria-label={thinking ? 'WayFare is replying' : 'Plan it'} data-busy={thinking || loading || undefined} disabled={!workspaceId || loading || initializing || thinking}>{thinking || loading ? <span className="wf-send-spin" aria-hidden="true" /> : <Icon name="send" />}</button>
           <Pop open={pop === 'route'} label="Route" left={52} onClose={() => setPop(null)}>
             <h4>Where from and to?</h4>
             <div className="wf-dates">
@@ -247,8 +340,8 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
             </div>
             <p className="wf-muted wf-pop-note">{SAMPLE_SCOPE}</p>
             <div className="wf-pf">
-              <button type="button" className="wf-button" data-size="sm" onClick={() => { setBudgetText(null); change(defaultPreferences({ workspaceId: workspaceId ?? 'pending', now: ctx.clock.now() }), false); }}>Use supported sample</button>
-              <button type="button" className="wf-button" data-variant="dark" data-size="sm" onClick={() => { setPop(null); if (result) void generate(); }}>Done</button>
+              <button type="button" className="wf-button" data-size="sm" onClick={() => { setBudgetText(null); change(defaultPreferences({ workspaceId: workspaceId ?? 'pending', now: ctx.clock.now() }, home.key), false); }}>Use supported sample</button>
+              <button type="button" className="wf-button" data-variant="dark" data-size="sm" onClick={() => { setPop(null); applyRoute(); }}>Done</button>
             </div>
           </Pop>
           <Pop open={pop === 'trav'} label="Travelers" left={210} onClose={() => setPop(null)}>
@@ -261,8 +354,8 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
                 <button type="button" aria-label={k === 'a' ? 'More adults' : 'More children'} disabled={travelers >= 9} onClick={() => setTrav((t) => ({ ...t, [k]: t[k] + 1 }))}>+</button>
               </div>
             </div>)}
-            <p className="wf-muted wf-pop-note">Sample quotes are priced for one traveler.</p>
-            <div className="wf-pf"><button type="button" className="wf-button" data-variant="dark" data-size="sm" onClick={() => setPop(null)}>Done</button></div>
+            <p className="wf-muted wf-pop-note">Group pricing: flights and tickets per person, one hotel room per two, one car per four.</p>
+            <div className="wf-pf"><button type="button" className="wf-button" data-variant="dark" data-size="sm" onClick={() => { setPop(null); if (travelers !== preferences.travelers) change({ travelers }); }}>Done</button></div>
           </Pop>
           <Pop open={pop === 'date'} label="Dates" left={330} onClose={() => setPop(null)}>
             <h4>When are you going?</h4>
@@ -279,6 +372,19 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
           </Pop>
         </div>
       </form>
+      {(thread.length > 0 || thinking) && <div className="wf-thread" aria-label="Conversation with WayFare" role="log" aria-busy={thinking}>
+        {thread.map((m, i) => <div key={i} className="wf-msg" data-from={m.from}>
+          {m.from !== 'you' && <span className="wf-spark" aria-hidden="true"><Icon name={m.from === 'error' ? 'alert' : 'spark'} /></span>}
+          <p><span className="wf-visually-hidden">{m.from === 'you' ? 'You: ' : 'WayFare: '}</span>{m.text}
+            {m.retry !== undefined && <button type="button" className="wf-msg-retry" onClick={() => void ask(m.retry!, true)}>Try again</button>}</p>
+        </div>)}
+        {thinking && <div className="wf-msg wf-msg-typing" data-from="wayfare" aria-label="WayFare is typing">
+          <span className="wf-spark" aria-hidden="true"><Icon name="spark" /></span>
+          <p><i /><i /><i /></p>
+        </div>}
+        <div ref={threadEnd} />
+        <p className="wf-thread-note">{assistant.label}</p>
+      </div>}
       <div className="wf-examples">
         <div className="wf-eh">Or start from an example</div>
         <div className="wf-ex-grid">
@@ -301,14 +407,14 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
         <Link className="wf-button" data-size="sm" to={`/trips/${tripId}/itinerary`}>View itinerary</Link>
         <p className="wf-muted">Budget and ranking apply to the comparison below and are not saved with the plan.</p>
       </section>}
-      {restored && <div className="wf-restored-note"><Notice tone="info">Saved selection restored. The original budget and ranking were not saved; this comparison starts at $1,000, ordered by price.</Notice></div>}
+      {restoredBudget !== null && <div className="wf-restored-note"><Notice tone="info">Saved selection restored. The original budget and ranking were not saved; this comparison starts at ${Number(restoredBudget).toLocaleString('en-US')}, ordered by price.</Notice></div>}
       {error && <ErrorState error={error} onRetry={() => retry.current()} />}
-      {message && <div role="status"><Notice tone={replayed ? 'info' : 'success'}>{message}</Notice></div>}
+      {message && <div role="status"><Notice tone={replayed ? 'info' : 'success'}>{message}{addedTrip && <> <Link to={`/trips/${addedTrip.id}`}>Open {addedTrip.title}</Link></>}</Notice></div>}
       {loading && !result && <><div className="wf-ah"><span className="wf-spark"><Icon name="spark" /></span><p className="wf-muted">Wayfinder is comparing flights, stays and activities…</p></div><div className="wf-plan-options">{[0, 1, 2].map((i) => <div key={i} className="wf-shimmer" />)}</div></>}
       {result && <section aria-label="Plan comparison">
         <div className="wf-ah"><span className="wf-spark"><Icon name="spark" /></span><div>
-          <b>I found {result.options.length} plans for {result.preferences.destination}, {dateLabel(result.preferences.startDate, result.preferences.endDate)} · {result.preferences.travelers} traveler.</b>
-          <p className="wf-muted">Sample quotes for {nights} night{nights === 1 ? '' : 's'}, one traveler and the listed parts only.{travelers > 1 ? ` You chose ${travelers} travelers; group pricing is not supported.` : ''} Change what matters to you and Wayfinder re-ranks them.{asked && !/new york|nyc|jfk/i.test(asked) ? ' This demo only has sample candidates for San Francisco → New York, Nov 20–23.' : ''}</p>
+          <b>I found {result.options.length} plans for {result.preferences.destination}, {dateLabel(result.preferences.startDate, result.preferences.endDate)} · {result.preferences.travelers} traveler{result.preferences.travelers === 1 ? '' : 's'}.</b>
+          <p className="wf-muted">Sample quotes for {nights} night{nights === 1 ? '' : 's'}, {result.preferences.travelers === 1 ? 'one traveler' : `${result.preferences.travelers} travelers (group pricing)`} and the listed parts only. Change what matters to you and Wayfinder re-ranks them.</p>
         </div></div>
         <div className="wf-wfbox">
           <div className="wf-wfk"><Icon name="compass" />Wayfinder<span className="wf-label-mono">Compare your options</span></div>
@@ -322,13 +428,13 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
           <div><span className="wf-lbl">What matters most</span><div className="wf-seg" role="group" aria-label="What matters most">
             {(['price', 'convenience', 'flexibility'] as const).map((k) => <button key={k} type="button" aria-pressed={preferences.priority === k} onClick={() => change({ priority: k })}>{k[0]!.toUpperCase() + k.slice(1)}</button>)}
           </div></div>
-          <div><span className="wf-lbl">Saturday morning</span><div className="wf-seg" role="group" aria-label="Saturday morning">
-            {([['skyline', 'Skyline walk · $80'], ['free_time', 'Free time']] as const).map(([k, l]) => <button key={k} type="button" aria-pressed={preferences.interest === k} onClick={() => change({ interest: k })}>{l}</button>)}
+          <div><span className="wf-lbl">{shownDest.interest.when}</span><div className="wf-seg" role="group" aria-label={shownDest.interest.when}>
+            {([['skyline', shownDest.interest.label], ['free_time', 'Free time']] as const).map(([k, l]) => <button key={k} type="button" aria-pressed={preferences.interest === k} onClick={() => change({ interest: k })}>{l}</button>)}
           </div></div>
           <p className="wf-why"><Icon name="info" />{result.preferences.priority === 'price' ? 'Ordered by listed cost. A plan with a missing price goes last.' : `Ordered by ${result.preferences.priority}, then by price. Budget checks stay the same.`}</p>
         </div>
         {dirty && <Notice tone="warning">Preferences changed. These are previous results; they update when the new comparison is ready.</Notice>}
-        <div className="wf-plan-options">{result.options.map((o, i, l) => card(o, i, l))}</div>
+        <div className="wf-plan-options" data-busy={loading || thinking || undefined} aria-busy={loading || thinking}>{result.options.map((o, i, l) => card(o, i, l))}</div>
         <div className="wf-cmp">
           <h3>Side by side</h3>
           <p>Every listed cost, in one place. The lowest price in each row is green. Return travel, meals and unlisted fees aren’t included.</p>

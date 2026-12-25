@@ -564,11 +564,16 @@ blockquote {
   }
 }
 
-/* Icons: 24 px grid, 1.6 stroke, round caps (r2 Foundations 55:39). */
+/* Icons: Phosphor regular weight (filled glyphs on a 256 grid). */
 .wf-icon {
   width: 20px;
   height: 20px;
   flex: none;
+  fill: currentColor;
+  stroke: none;
+}
+/* Outline glyphs kept from r2 (e.g. the boarding-pass plane): 24 px grid, 1.6 stroke, round caps. */
+.wf-icon.wf-icon-stroke {
   fill: none;
   stroke: currentColor;
   stroke-width: 1.6;

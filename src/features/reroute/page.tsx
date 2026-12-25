@@ -32,13 +32,50 @@ function lineLabel(data: Comparison, bookingId: string) {
   return b.title.replace(/^Lower Manhattan /, '');
 }
 
+/**
+ * Deadline labels sit beside their dotted line, never across it or across a neighbour's line or
+ * label: right of the line when there is room, otherwise left, otherwise one row lower.
+ */
+type MarkIn = { key: string; x: number; y: number; text: string };
+export function placeMarks(marks: MarkIn[], minX: number, maxX: number) {
+  const GAP = 6, ROW = 16, CHAR = 6.4; // 600 11px Figtree is about 6.4 px per character
+  const lines = marks.map((m) => m.x);
+  const boxes: { l: number; r: number; y: number }[] = [];
+  const clear = (l: number, r: number, y: number) =>
+    l >= minX - 50 && r <= maxX + 14
+    && lines.every((x) => x < l - 2 || x > r + 2)
+    && boxes.every((b) => Math.abs(b.y - y) >= 14 || b.r + 4 < l || r + 4 < b.l);
+  return marks.map((m) => {
+    const w = m.text.length * CHAR;
+    for (let row = 0; row < 4; row++) {
+      const y = m.y + row * ROW;
+      const right = { l: m.x + GAP, r: m.x + GAP + w };
+      const left = { l: m.x - GAP - w, r: m.x - GAP };
+      for (const [side, b] of [['start', right], ['end', left]] as const) {
+        if (clear(b.l, b.r, y)) {
+          boxes.push({ ...b, y });
+          return { ...m, lineX: m.x, textX: side === 'start' ? b.l : b.r, y, anchor: side };
+        }
+      }
+    }
+    boxes.push({ l: m.x + GAP, r: m.x + GAP + w, y: m.y });
+    return { ...m, lineX: m.x, textX: m.x + GAP, y: m.y, anchor: 'start' as const };
+  });
+}
+
 /** Money back if you cancel at time t, from ReRoute's comparison (piecewise constant between deadlines). */
-function MoneyChart({ data, now, tz }: { data: Comparison; now: Instant; tz: string }) {
+export function MoneyChart({ data, now, tz }: { data: Comparison; now: Instant; tz: string }) {
   const H = 72;
   const X0 = 56, X1 = 620, Y0 = 24, Y1 = 206;
   const series = useMemo(() => {
     const t0 = Date.parse(now);
+    // Recorded recoveries survive later cutoffs. Do not label their historical
+    // policy deadlines as future losses on the preserved comparison line.
+    const settled = new Set(data.snapshot.actions.filter(a => a.tripId === data.tripId
+      && a.disruptionId === data.disruption.id && (a.action === 'cancel' || a.action === 'replace')
+      && (a.result.status === 'simulated' || a.result.status === 'provider_confirmed')).map(a => a.bookingId));
     const marks = data.deadlines
+      .filter(d => !settled.has(d.booking.id))
       .filter((d) => d.at && Date.parse(d.at) > t0 && Date.parse(d.at) <= t0 + H * 3_600_000)
       .map((d) => ({ d, h: (Date.parse(d.at!) - t0) / 3_600_000 }));
     const at = (h: number) => {
@@ -48,7 +85,9 @@ function MoneyChart({ data, now, tz }: { data: Comparison; now: Instant; tz: str
     const points = [{ h: 0, v: at(0) }, ...marks.map((m) => ({ h: m.h, v: at(m.h) }))];
     return { marks, points };
   }, [data, now]);
-  const [hover, setHover] = useState<{ h: number; v: number | null } | null>(null);
+  // Keep only the pointer position; the value is read from the current series on every render,
+  // so a demo-clock or data change under a still pointer never leaves a stale amount.
+  const [hoverH, setHoverH] = useState<number | null>(null);
   const paid = minor(data.options.find((o) => o.kind === 'cancel_trip')?.cashPaidBeforeRefunds) ?? 0;
   const top = Math.max(paid, 1);
   const X = (h: number) => X0 + (h / H) * (X1 - X0);
@@ -59,15 +98,16 @@ function MoneyChart({ data, now, tz }: { data: Comparison; now: Instant; tz: str
   for (const p of pts.slice(1)) path += ` H${X(p.h).toFixed(1)} V${Y(p.v).toFixed(1)}`;
   path += ` H${X(H)}`;
   const valueAt = (h: number) => [...pts].reverse().find((p) => p.h <= h)!.v;
+  const hover = hoverH === null ? null : { h: hoverH, v: valueAt(hoverH) };
   const ticks = [0, Math.round(top / 3 / 10000) * 100, Math.round((2 * top) / 3 / 10000) * 100, top / 100];
-  const cur = data.options[0]!.expectedCashRecovery;
+  const cur = data.options.find(o => o.kind === 'cancel_trip')!.expectedCashRecovery;
   const currency = isUnknown(cur) ? 'USD' : cur.currency;
   const m0 = (v: number) => whole({ amountMinor: v, currency });
   const onMove = (e: React.PointerEvent<SVGRectElement>) => {
     const r = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
     const sx = ((e.clientX - r.left) / r.width) * 640;
     const h = Math.max(0, Math.min(H, ((sx - X0) / (X1 - X0)) * H));
-    setHover({ h, v: valueAt(h) });
+    setHoverH(h);
   };
   return (
     <div className="wf-rr-chart">
@@ -83,7 +123,7 @@ function MoneyChart({ data, now, tz }: { data: Comparison; now: Instant; tz: str
             <g key={v}>
               <line x1={X0} x2={X1} y1={Y(v * 100)} y2={Y(v * 100)} />
               <text x={X0 - 8} y={Y(v * 100) + 4} textAnchor="end">
-                ${v.toLocaleString('en-US')}
+                {m0(v * 100)}
               </text>
             </g>
           ))}
@@ -98,31 +138,32 @@ function MoneyChart({ data, now, tz }: { data: Comparison; now: Instant; tz: str
         </text>
         <path d={`${path} V${Y(0)} H${X(0)}Z`} fill="url(#wf-rr-ga)" />
         <path d={path} fill="none" className="wf-rr-line" strokeWidth="2.5" strokeLinejoin="round" />
-        {series.marks.map((m, i) => {
-          const x = X(m.h);
+        {placeMarks(series.marks.map((m) => {
           const drop = (minor(m.d.before) ?? 0) - (minor(m.d.after) ?? 0);
-          const y = Y(valueAt(m.h + 0.001));
           const name = m.d.booking.kind === 'hotel' ? 'Hotel' : m.d.booking.kind === 'transfer' ? 'Ride' : m.d.booking.kind === 'activity' ? 'Walk' : 'Flight';
-          return (
-            <g key={`${m.d.booking.id}-${m.d.at}`}>
-              <line x1={x} x2={x} y1={Y(top) + 4} y2={Y1} className="wf-rr-dl" strokeDasharray="3 4" />
-              <text x={x + (i === 1 ? -6 : i === 2 ? 6 : 0)} y={y + 18 + (i === 2 ? 16 : 0)} textAnchor={i === 1 ? 'end' : i === 2 ? 'start' : 'middle'} className="wf-rr-mark">
-                {name} −{m0(drop)}
-              </text>
-            </g>
-          );
-        })}
+          return { key: `${m.d.booking.id}-${m.d.at}`, x: X(m.h), y: Y(valueAt(m.h + 0.001)) + 18, text: `${name} −${m0(drop)}` };
+        }), X0, X1).map((l) => (
+          <g key={l.key}>
+            <line x1={l.lineX} x2={l.lineX} y1={Y(top) + 4} y2={Y1} className="wf-rr-dl" strokeDasharray="3 4" />
+            <text x={l.textX} y={l.y} textAnchor={l.anchor} className="wf-rr-mark">{l.text}</text>
+          </g>
+        ))}
         {hover && (
           <g>
             <line x1={X(hover.h)} x2={X(hover.h)} y1={Y(top)} y2={Y1} className="wf-rr-cross" />
-            <circle cx={X(hover.h)} cy={Y(hover.v ?? 0)} r="5" className="wf-rr-dot" strokeWidth="2" />
+            <circle cx={X(hover.h)} cy={Y(hover.v)} r="5" className="wf-rr-dot" strokeWidth="2" />
           </g>
         )}
         <circle cx={X(0)} cy={Y(pts[0]!.v)} r="5" className="wf-rr-dot" strokeWidth="2" />
-        <rect x={X0} y={Y0} width={X1 - X0} height={Y1 - Y0} fill="transparent" onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setHover(null)} />
+        <rect x={X0} y={Y0} width={X1 - X0} height={Y1 - Y0} fill="transparent" onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setHoverH(null)} />
       </svg>
-      {hover && hover.v !== null && (
-        <div className="wf-rr-tip" style={{ left: `${(X(hover.h) / 640) * 100}%`, top: `${(Y(hover.v) / 250) * 100}%` }}>
+      {hover && (
+        <div className="wf-rr-tip" style={{
+          left: `${(X(hover.h) / 640) * 100}%`, top: `${(Y(hover.v) / 250) * 100}%`,
+          // Move the anchor through the tooltip as it moves through the chart.
+          // With max-width:100%, both edges stay within the chart at any width.
+          transform: `translate(-${(X(hover.h) / 640) * 100}%, -125%)`,
+        }}>
           {hover.h < 0.5 ? 'Now' : fmt(new Date(Date.parse(now) + hover.h * 3_600_000).toISOString(), tz, { weekday: 'short', hour: 'numeric', minute: '2-digit' })} · <b>+{m0(hover.v)}</b> back · −{m0(paid - hover.v)} lost
         </div>
       )}
@@ -209,6 +250,14 @@ export function ReRoutePage({ tripId, ctx }: FeaturePageProps) {
   const chosen = selected === 'cancel_trip' ? cancel : keep;
   const replacement = keep && data ? data.snapshot.quotes.find((q) => q.id === keep.bookingActions.find((a) => a.action === 'replace')?.replacementQuoteId) : undefined;
   const remaining = preview ? preview.option.bookingActions.filter((a) => a.action !== 'keep' && !preview.comparison.snapshot.actions.some((s) => s.bookingId === a.bookingId && s.disruptionId === preview.option.disruptionId && s.action === a.action && s.result.status === 'simulated')).length : 0;
+  const onChoiceKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (done || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const next = e.key === 'Home' ? 'cancel_trip' : e.key === 'End' ? 'continue'
+      : selected === 'cancel_trip' ? 'continue' : 'cancel_trip';
+    setChoice(next);
+    e.currentTarget.querySelector<HTMLButtonElement>(`[data-choice="${next}"]`)?.focus();
+  };
   const total = preview ? preview.option.bookingActions.filter((a) => a.action !== 'keep').length : 0;
 
   return <div className="wf-reroute">
@@ -233,8 +282,8 @@ export function ReRoutePage({ tripId, ctx }: FeaturePageProps) {
         </div>
       </div>
 
-      <div className="wf-reroute-options" role="radiogroup" aria-label="Your options">
-        <button type="button" role="radio" className="wf-rr-opt" aria-checked={selected === 'cancel_trip'} disabled={done && selected !== 'cancel_trip'} onClick={() => !done && setChoice('cancel_trip')}>
+      <div className="wf-reroute-options" role="radiogroup" aria-label="Your options" onKeyDown={onChoiceKeyDown}>
+        <button type="button" role="radio" data-choice="cancel_trip" tabIndex={selected === 'cancel_trip' ? 0 : -1} className="wf-rr-opt" aria-checked={selected === 'cancel_trip'} disabled={done && selected !== 'cancel_trip'} onClick={() => !done && setChoice('cancel_trip')}>
           <span className="wf-rr-rad" aria-hidden="true" />
           <h3>Cancel the whole trip</h3>
           <div><span className="wf-big wf-num wf-gain">+{whole(cancel.expectedCashRecovery)}</span> <span className="wf-muted">back to you</span><span className="wf-exp">Expected</span></div>
@@ -244,22 +293,29 @@ export function ReRoutePage({ tripId, ctx }: FeaturePageProps) {
           </ul>
           {cancel.constraints.length > 0 && <span className="wf-rr-warn">Review needed: {cancel.constraints[0]}</span>}
         </button>
-        <button type="button" role="radio" className="wf-rr-opt" aria-checked={selected === 'continue'} disabled={done && selected !== 'continue'} onClick={() => !done && setChoice('continue')}>
+        <button type="button" role="radio" data-choice="continue" tabIndex={selected === 'continue' ? 0 : -1} className="wf-rr-opt" aria-checked={selected === 'continue'} disabled={done && selected !== 'continue'} onClick={() => !done && setChoice('continue')}>
           <span className="wf-rr-rad" aria-hidden="true" />
           <h3>Keep the trip</h3>
-          <div><span className="wf-big wf-num wf-loss">−{whole(keep.extraCashNeeded)}</span> <span className="wf-muted">for a new {root.kind === 'flight' ? 'flight' : 'booking'}</span></div>
+          {minor(keep.extraCashNeeded) === null
+            ? <div><span className="wf-big wf-rr-pending">Price needed</span> <span className="wf-muted">for a new {root.kind === 'flight' ? 'flight' : 'booking'}</span></div>
+            : <div><span className="wf-big wf-num wf-loss">−{whole(keep.extraCashNeeded)}</span> <span className="wf-muted">for a new {root.kind === 'flight' ? 'flight' : 'booking'}</span></div>}
           <ul>
             <li><Icon name="check" /><span>You still get <b className="wf-gain">+{whole(rootCash)}</b> back for the cancelled {root.kind === 'flight' ? 'flight' : 'booking'}</span></li>
             <li><Icon name="check" /><span>{replacement ? `${replacement.description.replace(/,.*$/, '')} instead (sample price). Hotel and plans stay.` : 'Replacement quote unavailable.'}</span></li>
           </ul>
-          {keep.constraints.length > 0 && <span className="wf-rr-warn">Review needed: {keep.constraints[0]}</span>}
+          {keep.constraints.length > 0 && <span className="wf-rr-warn">{keep.constraints[0]}</span>}
         </button>
       </div>
+
+      {chosen && chosen.constraints.length > 0 && <Notice tone="warning">
+        <p>{chosen.constraints.join(' ')}</p>
+        <Link relative="path" to="../import">Review policy in intake</Link>
+      </Notice>}
 
       <div className="wf-rr-chart-card">
         <div>
           <h3>How much comes back if you cancel later</h3>
-          <p className="wf-muted">Each step down is a refund deadline. Hover or drag along the line to see any moment.</p>
+          <p className="wf-muted">Each step down is a refund deadline for an unrecorded action. Recorded refunds stay unchanged. Hover or drag along the line to see any moment.</p>
           <MoneyChart data={data} now={now} tz="America/New_York" />
         </div>
         <div>
@@ -307,6 +363,7 @@ export function ReRoutePage({ tripId, ctx }: FeaturePageProps) {
           <h3>Bookings</h3>
           <ul>{data.impacts.map((i) => <li key={i.booking.id}><b>{i.booking.title}</b> · {i.affected ? 'may be affected' : 'unaffected'} · {i.reason}</li>)}</ul>
           <h3>Refund deadlines</h3>
+          <p>Policy amounts below describe new cancellations. Previously recorded refunds stay unchanged.</p>
           <ul>{data.deadlines.map((d) => <li key={`${d.booking.id}-${d.at}`}><b>{d.booking.title}</b> · {d.label}{d.at ? ` · ${fmt(d.at, d.timezone, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}` : ''} · {d.status} · before <MoneyText value={d.before} />, at or after <MoneyText value={d.after} /> · Source: {d.source}</li>)}</ul>
           <h3>Assumptions</h3>
           <ul>{(chosen ?? cancel).assumptions.map((a) => <li key={a}>{a}</li>)}</ul>

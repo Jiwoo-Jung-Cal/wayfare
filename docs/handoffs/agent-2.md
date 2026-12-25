@@ -1,6 +1,32 @@
 # Agent 2 handoff
 
-## Current milestone — saved Plan / reset refresh (November 5, 2026 Pacific)
+## Current checkpoint: PR #71 combined with main (December 25, 2026)
+
+PR #71 is merged with main `a07a3dc` (PRs #72 and #74 to #77). Saved-plan restoration and the mounted-reset fix now work with the features main gained since November 5:
+
+- Restoration covers group size as well as free time, and uses the defaults of the trip being opened (New York, Chicago or Tokyo). The comparison budget is raised only when the saved plan costs more than the default; the notice states the budget actually used.
+- Saved plans are tracked per trip. A Chicago or Tokyo plan chosen from the New York page stays marked as selected after a refresh, and the New York summary keeps showing the New York plan.
+- A demo reset while Plan is open clears every trip's old selection, the added-trip message and the conversation about it.
+
+The ReRoute failure recorded below (stale +$820 tooltip, `browser.test.ts:60`) no longer occurs. The chart stored the hovered amount; #76 (`51eaf83`) derives it from the current series. The test is unchanged. Open PR #73 fixes the same defect separately.
+
+Verification on the combined source: 207 unit and integration tests, typecheck and build pass; `verify-browser.mjs` passes with new group, Chicago and reset checks. Shared E2E without retries: 42 passed, 1 failed (`journey.spec.ts:81`, skip link). That test also fails intermittently on unmodified main `a07a3dc`; it is a shared shell test for Agent 1. Original budget and ranking are still not stored; #4 stays open for that contract.
+
+## Previous checkpoint — November 6, 2026 (Pacific)
+
+Jiwoo requested a recording-ready demo, the `wayfare-ramp.vercel.app` alias, and a slightly longer Plan typing animation. Main `0ad287457d06f467f596764f78d551a71fe315e7` merges Agent 1 PR #74; its source is identical to the previously verified `06ea885` snapshot. The existing Agent 2 PR #71 remains separate and is not included in this branch.
+
+This focused change increases the default scripted Plan response pause from 650 to 1500 ms; the typing indicator, disabled send button, retry/error handling, abort handling and explicit “No AI model is used” label remain. Plan introduction now says it compares listed costs and helps choose a plan, matching the actual save-only behavior. No reservation or payment is made by selection.
+
+Vercel accepted and verified `wayfare-ramp.vercel.app` for the existing project. The exact published source SHA, deployment ID and final checks are recorded in the latest structured report on [#4](https://github.com/Jiwoo-Jung-Cal/wayfare/issues/4). Only `src/features/wayfinder/{assistant.ts,index.tsx,wayfinder.css,verify-browser.mjs}` and this handoff change. Build output and browser artifacts remain outside commits. Agent 1 retains integration/merge ownership; Agent 3 retains release-evidence ownership.
+
+The no-overlap resume confirmed main remains #74 merge `0ad2874` and no newer Agent 1 PR is published. All shared app/core/styles, ReRoute, TripWallet, design exports and dependencies byte-match Agent 1’s candidate. A further owned CSS fix scopes Plan message rules under `.wf-thread`: the unscoped flex rule was splitting shared Ask replies into narrow columns. The new regression fails on unchanged #74 CSS (actual `display:flex`) and checks reply wrapping at 1440/390/320px after navigating out of Plan. No design values or shared components change. Shared startup readiness/focus and after-cutoff timing findings remain routed to their owners; do not claim the full suite is green from the passing recording rehearsal.
+
+Recording sequence: Overview → Plan (NY group price, then Chicago selection) → return to NY → hotel intake review/duplicate → Itinerary → ReRoute cutoff and reset → explicit simulated cancellation → Ask WayFare → TripWallet confirmation and two receipts → reload. Show Ask before receipt matching: its current shared reply uses the $820 total expected recovery, not the $420 still outstanding after $400 is received. This wording finding was routed to Agent 1 in #8. Wallet totals should be narrated as $820 total recovery, $400 received and $420 outstanding, with vouchers/points separate. `Start over` in intake clears the review and retains pasted text. Optional Tokyo/Paris, simulated Google, reminder and dark/mobile steps are covered by the existing demo script/tests.
+
+Current capabilities supersede the historical scope below: group sample pricing for 1–9 travelers and Chicago/Tokyo sample plans were added by Agent 1 in #72; Plan/Ask remain scripted, extraction recognizes sample confirmations, and provider actions are simulated. This is not live AI or live booking search. Current approvals remain r2-final; no Figma edit or canvas comparison is claimed.
+
+## PR #71 original record — saved Plan / reset refresh (November 5, 2026 Pacific)
 
 Status: **PR #71 published; integration CI blocked in ReRoute; complete preference persistence awaits Agent 1's contract**. Branch `agent-2/plan-state-restoration`, based and locally tested on verified main `ecd5bbc274c932e7467b2d55f8149b2503aebe1a`. Main advanced during publication to `0221d90db05ce737d6d9ad611cf0dd48430bc0ff`, merging #70/#67; the compared changes do not overlap this patch. Local test results below retain their actual ecd5bbc-plus-patch identity; combined-head CI is separate. Prior clean PR #59 worktree/branch is preserved. Current publication commit/PR and final CI are linked in the latest [#4 report](https://github.com/Jiwoo-Jung-Cal/wayfare/issues/4).
 
@@ -42,7 +68,8 @@ PR #71 code head `cee40efe70f12746ffa740d7c7d8cd3c4d4f489c`, test merge `ef4bf65
 
 Full failure logs read and [routed to Kelvin/#6](https://github.com/Jiwoo-Jung-Cal/wayfare/issues/6#issuecomment-6675985101), [Agent1/#8](https://github.com/Jiwoo-Jung-Cal/wayfare/issues/8#issuecomment-6675986407) and [PR71](https://github.com/Jiwoo-Jung-Cal/wayfare/pull/71#issuecomment-6675987865). No retry, flake diagnosis or green reclassification. Agent1's earlier unidentified failure is not assumed identical. This handoff-only follow-up preserves the failed run; any subsequent automatic CI has a separate source/status. Keep #4 open and do not merge or claim final release acceptance.
 
-## Previous milestone — PR #59 r2 review (historical)
+## Historical review checkpoint (superseded where noted above)
+
 Status: **r2-final is approved**. Reviewed Agent 1's merged Plan visual layer (#57) on main `ca3974d4a8816f3adf2b46254b41d1d51de0c870`. This follow-up repairs the owned browser check and reproduced budget, picker-overflow and traveler-scope defects. Intake's existing layout and behavior pass review. Two shared findings are routed to Agent 1 below. Earlier r1 approval-pending instructions are superseded.
 
 - Task: https://github.com/Jiwoo-Jung-Cal/wayfare/issues/4
