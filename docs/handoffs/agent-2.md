@@ -10,7 +10,7 @@ PR #71 is merged with main `a07a3dc` (PRs #72 and #74 to #77). Saved-plan restor
 
 The ReRoute failure recorded below (stale +$820 tooltip, `browser.test.ts:60`) no longer occurs. The chart stored the hovered amount; #76 (`51eaf83`) derives it from the current series. The test is unchanged. Open PR #73 fixes the same defect separately.
 
-Verification on the combined source: 207 unit and integration tests, typecheck and build pass; `verify-browser.mjs` passes with new group, Chicago and reset checks. Shared E2E without retries: 42 passed, 1 failed (`journey.spec.ts:81`, skip link). That test also fails intermittently on unmodified main `a07a3dc`; it is a shared shell test for Agent 1. Original budget and ranking are still not stored; #4 stays open for that contract.
+Verification on the combined source: 207 unit and integration tests, typecheck and build pass; `verify-browser.mjs` passes with new group, Chicago and reset checks. Shared E2E without retries: 42 passed, 1 failed (`journey.spec.ts:81`, skip link). In that cloud container the test failed 12 of 12 repeats on this source and 12 of 12 on unmodified main `a07a3dc`; it passed in main's own CI run. The cause of the local failure was not found, so use the pull request's CI result for it. Original budget and ranking are still not stored; #4 stays open for that contract.
 
 ## Previous checkpoint — November 6, 2026 (Pacific)
 
