@@ -155,3 +155,5 @@
   .wf-thread .wf-msg, .wf-thread .wf-msg-typing i, .wf-send-spin, .wf-plan-options[data-busy]::before { animation: none; }
   .wf-plan-options { transition: none; }
 }
+
+.wf-saved-plan, .wf-restored-note { margin-bottom: 20px; }

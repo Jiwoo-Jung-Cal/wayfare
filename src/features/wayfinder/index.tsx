@@ -13,7 +13,8 @@ import { Icon, LogoMark } from '../../ui/icons.tsx';
 import { SAMPLE_SCOPE, createPlanGenerator, defaultPreferences, type ComparedPlan, type PlanningResult, type Preferences } from './handler.ts';
 import { DESTINATIONS, destinationFor, destinationOfTrip, tripFor, type Destination } from './catalog.ts';
 import { applyRequest, scriptedAssistant, type PlanAssistant } from './assistant.ts';
-import { selectPlanningOption } from './selection.ts';
+import { samePlan, selectPlanningOption } from './selection.ts';
+import { restoredPreferences, savedSelections, selectionKey, type SavedSelections } from './restoration.ts';
 import { planArt, type ArtKey } from './planArt.ts';
 import './wayfinder.css';
 import photoMidtown from './photos/plan-midtown.jpg';
@@ -93,8 +94,10 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   const [addedTrip, setAddedTrip] = useState<{ id: string; title: string } | null>(null);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [tripTitle, setTripTitle] = useState('your trip');
-  const [booked, setBooked] = useState(false);
-  const [saved, setSaved] = useState<PlanOption | null>(null);
+  // Every trip's saved plan: the comparison can show another destination, whose plan belongs to its own trip.
+  const [selections, setSelections] = useState<SavedSelections>({});
+  const saved = selections[tripId]?.plan ?? null;
+  const booked = selections[tripId]?.booked ?? false;
   const [result, setResult] = useState<PlanningResult | null>(null);
   const [error, setError] = useState<AppError | null>(null);
   const [loading, setLoading] = useState(false);
@@ -110,47 +113,60 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   const [draftDates, setDraftDates] = useState({ from: '', to: '' });
   const [dateErr, setDateErr] = useState(false);
   const [budgetText, setBudgetText] = useState<string | null>(null);
+  /** The budget a restored comparison starts at, while its notice is shown. */
+  const [restoredBudget, setRestoredBudget] = useState<string | null>(null);
+  const loadedSelection = useRef<string | null>(null);
+  const localSelection = useRef<PlanOption | null>(null);
   const busy = useRef(false);
   const retry = useRef<() => void>(() => {});
   const answerRef = useRef<HTMLDivElement>(null);
   const generator = useMemo(() => createPlanGenerator(), [tripId]);
   useEffect(() => {
     let active = true;
-    setInitializing(true); setError(null);
-    retry.current = () => setLoadAttempt((n) => n + 1);
-    Promise.all([ctx.repo.getTrip(tripId), ctx.repo.listPlans(tripId), ctx.repo.snapshot()]).then(([trip, plans, snap]) => {
+    setInitializing(true);
+    retry.current = () => { loadedSelection.current = null; setLoadAttempt((n) => n + 1); };
+    // The shell supplies a new context after shared refreshes (including demo resets).
+    // Read one snapshot so selection and booked state belong to the same read.
+    ctx.repo.snapshot().then(async (snap) => {
       if (!active) return;
       setInitializing(false);
-      if (!trip.ok) { setError(trip.error); return; }
-      if (!plans.ok) { setError(plans.error); return; }
-      setWorkspaceId(trip.value.workspaceId);
-      setTripTitle(trip.value.title);
-      setBooked(snap.ok && snap.value.bookings.some((b) => b.tripId === tripId));
-      const chosen = plans.value.find((p) => p.id === trip.value.selectedPlanId) ?? null;
-      setSaved(chosen);
-      // Re-open on the saved plan's group size and activity choice, so the saved card shows as chosen.
-      const group = Number(/-x(\d+)$/.exec(chosen?.id ?? '')?.[1] ?? 1);
-      if (chosen && (group > 1 || /-free-time(-x\d+)?$/.test(chosen.id))) {
-        setTrav({ a: group, c: 0 });
-        setPreferences((p) => ({ ...p, travelers: group, interest: /-free-time(-x\d+)?$/.test(chosen.id) ? 'free_time' : p.interest,
-          budget: String(Math.max(Number(p.budget), Math.ceil((chosen.total as { amountMinor?: number }).amountMinor ?? 0) / 100)) }));
+      if (!snap.ok) { setError(snap.error); return; }
+      const trip = snap.value.trips.find((t) => t.id === tripId);
+      if (!trip) { setError(appError('not_found', 'Could not find the saved trip')); return; }
+      const current = savedSelections(snap.value);
+      const selected = current[tripId]?.plan ?? null;
+      const key = selectionKey(trip, current);
+      const previous = loadedSelection.current;
+      const local = localSelection.current;
+      localSelection.current = null;
+      loadedSelection.current = key;
+      setWorkspaceId(trip.workspaceId);
+      setTripTitle(trip.title);
+      setSelections(current);
+      if (previous === key) return; // Preserve edited drafts and their errors.
+      if (previous !== null && local && current[local.tripId]?.plan.id === local.id) return; // In-memory preferences describe this selection.
+      if (previous !== null) { // A reset or outside change: the conversation and messages describe the old state.
+        askAbort.current?.abort();
+        setThinking(false); setThread([]);
       }
+      const next = restoredPreferences(trip, selected, { workspaceId: trip.workspaceId, now: ctx.clock.now() });
+      setPreferences(next); setBudgetText(null); setTrav({ a: next.travelers, c: 0 });
+      setPop(null); setDateErr(false); setDirty(false); setMessage(''); setReplayed(false); setAddedTrip(null);
+      setRestoredBudget(selected ? next.budget : null); setResult(null); setLoading(true); setError(null);
+      // Like the reference, the comparison for the trip's sample route is shown on arrival.
+      const response = await generator.generate(next, { tripId, workspaceId: trip.workspaceId, now: ctx.clock.now() });
+      if (!response) return; // Superseded by a newer request, or the page closed.
+      setLoading(false);
+      if (response.ok) setResult(response.value);
+      else setError(response.error);
     }).catch(() => { if (active) { setInitializing(false); setError(appError('unavailable', 'Could not load the saved trip')); } });
-    return () => { active = false; generator.invalidate(); };
-  }, [ctx.repo, tripId, generator, loadAttempt]);
-
-  // Like the reference, the comparison for the trip's sample route is shown on arrival.
-  const autoRan = useRef(false);
-  useEffect(() => {
-    if (!workspaceId || autoRan.current) return;
-    autoRan.current = true;
-    void generate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId]);
+    return () => { active = false; };
+  }, [ctx, tripId, generator, loadAttempt]);
+  useEffect(() => () => generator.invalidate(), [generator]);
   async function generate(next: Preferences = preferences) {
     if (!workspaceId) return;
     retry.current = () => { void generate(next); };
-    setLoading(true); setError(null); setMessage('');
+    setLoading(true); setError(null); setMessage(''); setRestoredBudget(null);
     const target = destinationFor(next.destination);
     const response = await generator.generate(next, { tripId: target?.tripId ?? tripId, workspaceId, now: ctx.clock.now() });
     if (!response) return;
@@ -160,7 +176,7 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   }
   /** Changing what matters re-ranks at once through the same generator (stale results can't be chosen meanwhile). */
   function change(patch: Partial<Preferences>, regenerate = true) {
-    generator.invalidate(); setLoading(false); setDirty(true); setError(null); setMessage('');
+    generator.invalidate(); setLoading(false); setDirty(true); setError(null); setMessage(''); setRestoredBudget(null);
     const next = { ...preferences, ...patch };
     setPreferences(next);
     if (regenerate && result) void generate(next);
@@ -184,11 +200,13 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
       }
       const response = await selectPlanningOption(ctx.repo, plan, ctx.clock.now());
       if (!response.ok) { setError(response.error); return; }
-      setSaved({ ...response.value.plan, status: 'selected' });
+      localSelection.current = response.value.plan;
       // Bookings may have changed since this page loaded (e.g. a demo reset): read them again
       // so a newly selected plan is never labelled booked when the trip has no bookings.
       const snap = await ctx.repo.snapshot();
-      setBooked(snap.ok && snap.value.bookings.some((b) => b.tripId === plan.tripId));
+      const chosen = response.value.plan;
+      setSelections((all) => snap.ok ? savedSelections(snap.value) : { ...all, [chosen.tripId]: { plan: chosen, booked: false } });
+      setRestoredBudget(null);
       setReplayed(response.value.replayed);
       setAddedTrip(plan.tripId !== tripId && target ? { id: target.tripId, title: target.title } : null);
       setMessage(created ? `Added ${created.title} to your trips. Plan saved. No reservation was made.`
@@ -246,8 +264,9 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
   const shownDest: Destination = destinationFor(shownPreferences.destination) ?? home;
 
   const card = ({ plan, knownSubtotal, budgetStatus }: ComparedPlan, index: number, list: ComparedPlan[]) => {
-    const isSaved = saved ? baseId(saved.id) === baseId(plan.id) && saved.id === plan.id : false;
-    const isCurrent = isSaved && booked;
+    const selection = selections[plan.tripId];
+    const isSaved = selection ? selection.plan.id === plan.id && samePlan(selection.plan, plan) : false;
+    const isCurrent = isSaved && !!selection?.booked;
     const total = plan.total;
     const known = !isUnknown(knownSubtotal) ? knownSubtotal.amountMinor / 100 : 0;
     const left = !isUnknown(total) ? budgetNum - total.amountMinor / 100 : null;
@@ -256,9 +275,9 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
       : known > budgetNum ? <span className="wf-loss">{m0({ amountMinor: Math.round((known - budgetNum) * 100), currency: 'USD' })}+ over budget</span>
       : <span className="wf-muted">Can’t check budget yet</span>;
     const badge = index === 0 ? { tone: 'ok', icon: 'check' as const, text: { price: 'Best price', convenience: 'Most convenient', flexibility: 'Most flexible' }[result!.preferences.priority] }
-      : isSaved ? { tone: 'info', icon: 'spark' as const, text: booked ? 'Your current trip' : 'Your selected plan' } : null;
+      : isSaved ? { tone: 'info', icon: 'spark' as const, text: isCurrent ? 'Your current trip' : 'Your selected plan' } : null;
     const block = budgetStatus === 'unknown' ? 'A price is still unknown. You can choose this once every part is quoted.' : budgetStatus === 'over' ? 'This is over your budget. Raise the budget or pick “Free time” to choose it.' : '';
-    const disabled = dirty || loading || saving !== null || budgetStatus !== 'within';
+    const disabled = initializing || dirty || loading || saving !== null || budgetStatus !== 'within';
     return <article key={plan.id} className="wf-pcard" data-selected={isSaved || undefined} aria-labelledby={`wf-pc-${plan.id}`} style={{ animationDelay: `${index * 70}ms` }}>
       <div className="wf-ph" role="img" aria-label={PHOTO[baseId(plan.id)] ? `Photo: ${PHOTO[baseId(plan.id)]![1]}` : `Illustration: ${plan.label}`}>
         {PHOTO[baseId(plan.id)] ? <img className="wf-photo" src={PHOTO[baseId(plan.id)]![0]} alt="" loading="lazy" />
@@ -280,7 +299,7 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
         <ul className="wf-assume">{plan.assumptions.map((a) => <li key={a}>{a}</li>)}</ul>
       </details>
       <div>
-        {isCurrent ? <Link className="wf-button" data-size="sm" to={`/trips/${tripId}`}>View your trip</Link>
+        {isCurrent ? <Link className="wf-button" data-size="sm" to={`/trips/${plan.tripId}`}>View your trip</Link>
           : <button type="button" className="wf-button" data-size="sm" data-variant={isSaved ? 'secondary' : 'dark'} disabled={disabled} onClick={() => void select(plan)}>{saving === plan.id ? 'Saving plan…' : isSaved ? 'Selected plan' : 'Choose this plan'}</button>}
       </div>
       {!isCurrent && block && <p className="wf-why-no">{block}</p>}
@@ -376,10 +395,19 @@ export function WayfinderPage({ tripId, ctx }: FeaturePageProps) {
           ))}
         </div>
       </div>
-      {saved && <div className="wf-recent"><span>{tripTitle} · {booked ? 'booked from this plan' : 'plan selected, nothing booked yet'}</span><span>{saved.label}</span></div>}
+      {saved && <div className="wf-recent"><span>{tripTitle} · {booked ? 'booked from this plan' : 'plan selected, nothing booked yet'}</span><span>{saved.label} · {isUnknown(saved.total) ? 'Total not fully quoted' : m0(saved.total)}</span></div>}
     </div>
 
     <div className="wf-answer" ref={answerRef}>
+      {saved && <section className="wf-card wf-stack wf-saved-plan" aria-label="Saved plan">
+        <h2>{booked ? 'Your current trip' : 'Your saved plan'}</h2>
+        <p><b>{saved.label} · {isUnknown(saved.total) ? 'Total not fully quoted' : m0(saved.total)}</b></p>
+        <p>{saved.summary}</p>
+        <p>{booked ? 'This trip has imported sample bookings. View the itinerary for their current states.' : 'Saved to your trip. No reservation was made.'}</p>
+        <Link className="wf-button" data-size="sm" to={`/trips/${tripId}/itinerary`}>View itinerary</Link>
+        <p className="wf-muted">Budget and ranking apply to the comparison below and are not saved with the plan.</p>
+      </section>}
+      {restoredBudget !== null && <div className="wf-restored-note"><Notice tone="info">Saved selection restored. The original budget and ranking were not saved; this comparison starts at ${Number(restoredBudget).toLocaleString('en-US')}, ordered by price.</Notice></div>}
       {error && <ErrorState error={error} onRetry={() => retry.current()} />}
       {message && <div role="status"><Notice tone={replayed ? 'info' : 'success'}>{message}{addedTrip && <> <Link to={`/trips/${addedTrip.id}`}>Open {addedTrip.title}</Link></>}</Notice></div>}
       {loading && !result && <><div className="wf-ah"><span className="wf-spark"><Icon name="spark" /></span><p className="wf-muted">Wayfinder is comparing flights, stays and activities…</p></div><div className="wf-plan-options">{[0, 1, 2].map((i) => <div key={i} className="wf-shimmer" />)}</div></>}
